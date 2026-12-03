@@ -7,11 +7,8 @@
 # revisions are resolved through the GitHub API and materialised with
 # `nix flake prefetch`. A run that finds nothing new costs about a minute.
 #
-# When the channel moved, the run also advances the store-path artifacts:
-# state is restored from the rolling release, update-outpaths runs its
-# incremental match-and-crawl, the rolling assets are re-published, and once
-# a day the changed artifacts are copied to a dated release tag with
-# data-pins.json repointed at them. No bump, no cut, no pin churn.
+# This fork keeps only the index: the store-path artifacts, their releases and
+# the cachix push are left to upstream.
 name: update-index
 
 on:
@@ -52,24 +49,11 @@ jobs:
             experimental-features = nix-command flakes
             accept-flake-config = true
 
-      # What this saves is the tool wrappers and their closure, which every run
-      # would otherwise rebuild. It does not cache the revisions themselves:
-      # those arrive through builtins.fetchTree and `nix flake prefetch`, which
-      # fetch at evaluation time and never consult a substituter.
-      #
-      # pushFilter keeps the index-derived data out. The site, its data trees,
-      # the database and the fetched release artifacts get new hashes with
-      # every index commit, are ~250 MB per run compressed, and are never
-      # substituted again once the next commit lands — they grew this cache to
-      # 13 GiB. A filtered path still gets pushed if a pushed path's closure
-      # holds it, so the wrappers that embed one (test-site, serve-site, the
-      # mvs wrapper around multiverse.db) are named too. No spaces in the
-      # regex: the post-build hook passes it to grep unquoted.
+      # Pull-only: upstream's cache holds the tool wrappers and their closure.
       - uses: cachix/cachix-action@v17
         with:
           name: nixpkgs-multiverse
-          authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
-          pushFilter: '(-(multiverse-data|nixpkgs-multiverse-(site|site-data|store-data)|multiverse\.db|test-site|check-site|serve-site|mvs)|\.json\.gz)$'
+          skipPush: true
 
       # NIXPKGS is deliberately left unset: with no clone on disk the script
       # resolves new channel revisions through the GitHub API instead, which is
@@ -126,87 +110,9 @@ jobs:
       - name: Keep the tree formatted
         run: nix fmt
 
-      # The rolling tip file carries the revisionCount it was built against;
-      # when it matches the index just updated above, the channel has not
-      # moved since the last data run and every data step below is skipped.
-      # A missing rolling asset reads as stale, which is what bootstraps.
-      - name: Check whether the store-path data is stale
-        id: data
-        run: |
-          current=$(python3 -c 'import json; print(json.load(open("index/versions.json"))["revisionCount"])')
-          rolling=$(curl -fsSL https://github.com/fzakaria/nixpkgs-multiverse/releases/download/data-rolling/tip-outpaths-x86_64-linux.json \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["revisionCount"])' || echo 0)
-          echo "index covers $current revisions; rolling data covers $rolling"
-          if [ "$current" != "$rolling" ]; then
-            echo "stale=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "stale=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      # Previous artifacts and crawl graph from the rolling release, pinned
-      # graph shards as the consolidation fallback — a fresh runner starts
-      # warm. See tools/restore-outpaths-state.sh.
-      - name: Restore the outpaths state
-        if: steps.data.outputs.stale == 'true'
-        run: bash tools/restore-outpaths-state.sh
-
-      # Fetch the new bump's listing, evaluate the new revisions for every
-      # published system, join the two into exact per-system digests, crawl the
-      # newly resolved digests and their frontier, consolidate. Every step is
-      # incremental: the evaluation covers the new bumps only, and the join
-      # carries every older pair over from the previous cut.
-      #
-      # The listing names no darwin path, so darwin rides entirely on the
-      # join's --probe-cache. See tools/update-outpaths.sh.
-      - name: Update the store-path artifacts
-        if: steps.data.outputs.stale == 'true'
-        # A standard runner has 4 vCPU and 16 GB, so one worker per core, each
-        # recycling at 2.5 GB — 10 GB at peak. Systems are evaluated one after
-        # another within a revision, so the third costs time and not memory.
-        # The evaluation is the slow half of this job (~6 minutes for two
-        # revisions across two systems at two workers) and it is CPU-bound, so
-        # the cores are what buys it back. More HTTP concurrency would do
-        # nothing here; the crawl already runs at ~3,500 narinfos/s.
-        env:
-          EVAL_WORKERS: 4
-          EVAL_MAXMEM: 2500
-        run: nix run .#update-outpaths
-
-      - name: Publish the rolling state
-        if: steps.data.outputs.stale == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload data-rolling --clobber \
-            index/.outpaths/data/outpaths-*.json \
-            index/.outpaths/data/tip-outpaths-*.json \
-            index/.outpaths/data/outs-*.json \
-            index/.outpaths/data/misses-*.json \
-            index/.outpaths/graph.jsonl.gz
-
-      # Piggybacked on the first data run of each UTC day: shard by closing
-      # period, upload whatever differs from its pin to a dated tag, and
-      # repoint data-pins.json (committed below). Later bumps the same day
-      # ride the rolling release until tomorrow's cut.
-      - name: Cut the dated data release
-        if: steps.data.outputs.stale == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="data-$(date -u +%Y%m%d)"
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            echo "$TAG already cut; next cut tomorrow"
-            exit 0
-          fi
-          python3 tools/shard-data.py \
-            --revisions revisions.json --versions index/versions.json \
-            --outpaths index/.outpaths/data/outpaths-*.json index/.outpaths/data/tip-outpaths-*.json \
-            --data-dir index/.outpaths/data --out-dir index/.outpaths/data/shards
-          bash tools/cut-data-release.sh "$TAG"
-
       - name: Commit
         run: |
-          if git diff --quiet -- revisions.json releases.json index README.md data-pins.json; then
+          if git diff --quiet -- revisions.json releases.json index README.md; then
             echo "nothing new"
             exit 0
           fi
@@ -217,15 +123,12 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add revisions.json releases.json index README.md data-pins.json
+          git add revisions.json releases.json index README.md
           git commit -m "Index nixpkgs through ${tip}"
 
-          # A push can still lose a race against a human, and dropping the
-          # commit is not harmless: the assets are already uploaded, and
-          # cut-data-release.sh skips a tag it has already cut, so a lost
-          # data-pins.json bump would not be regenerated until tomorrow. Rebase
-          # onto whatever landed and try once more; a conflict here is a real
-          # disagreement about generated files and should fail loudly.
+          # A push can still lose a race against a human. Rebase onto whatever
+          # landed and try once more; a conflict here is a real disagreement
+          # about generated files and should fail loudly.
           git push || {
             echo "push rejected; rebasing onto the current tip and retrying"
             git pull --rebase origin "${{ github.ref_name }}"
